@@ -1,0 +1,2 @@
+python3 -I tools/r26-pattern.py 128 64 6 | ffmpeg -nostdin -y -v error -f rawvideo -pix_fmt yuv420p -s 128x64 -r 25 -i - -frames:v 6 -an -c:v libx264 -threads 1 -profile:v baseline -preset medium -qp 24 -pix_fmt yuv420p -x264-params slice-max-mbs=8:ref=1:bframes=0:keyint=250:min-keyint=250:scenecut=0 -bitexact -f h264 streams/r26-ip-128x64.h264
+ffmpeg -nostdin -y -v error -xerror -f h264 -i streams/r26-ip-128x64.h264 -f rawvideo -pix_fmt yuv420p streams/r26-ip-128x64.i420

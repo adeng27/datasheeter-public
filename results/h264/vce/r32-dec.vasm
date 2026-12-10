@@ -1,0 +1,632 @@
+; r32-dec: our own VCE program for CAVLC I and P slices (R32; the I path is R31's r31-dec.vasm).
+;
+; Written from what docs/vce-isa.md and the X-R31TRACE (I slices) and X-R32PTRACE (P slices of
+; frames 1..5) traces show dec-prog doing (tools/vce-sim.py reproduces every traced step), with
+; our own registers, our own parameter block and state kept in registers.  One launch decodes
+; one slice: per macroblock it waits for the codec, checks for the end of the slice data, reads
+; mb_skip_run (P), mb_type and the intra chroma mode through the SINT symbol port, and hands the
+; macroblock to the codec with the same register writes, in the same order and with the same
+; values, as dec-prog.  The P path (X-R32PTRACE, dec-prog +0xC30..+0xCC0 skip run, +0xCEC
+; skipped MB, +0x117C inter MB): a skipped MB is c30/c48/c48/c34 = 0, c28 = 0x58400, c40 = 0x220;
+; an inter MB (mb_type 0..4) is c30 = mb_type << 1, c9c = 0x500 (P_8x8 types only), 0x100, 0x101,
+; 0x400, c28 = 0x18400, c38 read (0), c40 = 0x200; an intra MB in a P slice is mb_type - 5 on
+; the I path.  Motion vectors, ref_idx, sub_mb_type and residuals are parsed by the codec.
+;
+; Our program runs fewer words than dec-prog between codec accesses (about 40% fewer per MB);
+; X-R31NOPAD showed the decode does not need dec-prog's spacing (no delay words in here).
+;
+; Launch (r27-dec-seq.h): r0 = 0, r1 = 0x7F000000, r2 = the slice flags (0xB10 for I),
+; PC = 0, endcodes 5 and 7 enabled (+0x28 = 0xA0).  Ends with "signal #7" (reason 7) after
+; the slice, or "signal #5" (reason 5) on a case this program does not handle (P slices,
+; I_PCM, a field/MBAFF flag, a P-path case the traces never took), so the ARM sees it.
+;
+; Registers (ours):
+;   r40 flags (r2 at launch; low nibble = neighbour bits, updated per MB)
+;   r41 error bits (1 = slice data ended; 2 = SINT status error, 4 = mb_type out of range,
+;       8 = the unit condition after the MB set-up was false: dec-prog sets 2 for all three)
+;   r42 MBs done   r43 MBs left   r44 column   r45 row   r46 edge bits   r47 MB flags
+;   r48 / r49 MB-info pointers (current / other)   r50 the SINT +0xCA8 word   r51 the +0xC8C word
+;   r52 the position word (row << 8 | column of the last MB)   r53 mb_type   r54 the +0x320 word
+;   r55 mb_skip_run left (-1: read one at the next P MB)   r56 1 = this MB skipped
+;   r24 last SINT +0xC14 status   r25 poll counter   r26..r36 scratch   r38 return address (sync)
+; Kept as dec-prog has them where its unit-condition word reads them (op 04 sub 0x1e "fl": what
+; it tests is not known, so its operands hold the same values as in dec-prog):
+;   r0 = 0, r9 / r12 / r13 (fl #2), r11 = row << 8, r19 = slice data bits, r20 = STRM_POS, r21 = r20 + 24 (fl #0)
+
+; ---- the parameter block the ARM writes before each launch (our layout)
+.equ P_COL0     0x600     ; first MB's column
+.equ P_ROW0     0x604     ; first MB's row
+.equ P_LASTCOL  0x608     ; width in MBs - 1
+.equ P_NMB      0x60C     ; MBs in the slice
+.equ P_BITS     0x610     ; slice data bits (NAL bits - header bits)
+.equ P_MBI      0x614     ; MB-info pointer of the first MB (bus)
+.equ P_MBI2     0x618     ; the other MB-info pointer (bus)
+.equ P_EDGE     0x61C     ; edge bits of the first MB: 2 | 4 (row > 0) | 8 (column > 0)
+.equ P_PICMB    0x620     ; MBs in the picture (loop bound)
+.equ P_SLICE    0x624     ; MB flags at the start: 5 for an I slice (bit 2 = I)
+; ---- what the program leaves for the ARM
+.equ S_CNT      0x640     ; MBs decoded
+.equ S_LEFT     0x644
+.equ S_COL      0x648
+.equ S_ROW      0x64C
+.equ S_ERR      0x650
+.equ S_END      0x654     ; 7: slice ended, 5: unsupported case
+.equ ENTRY      0x0
+
+; ---- codec registers (offsets from the codec base, h264.sint.* facts / dec-prog trace)
+.equ SINT_SYM   0xC20     ; symbol port: write a read command, read the value
+.equ SINT_STAT  0xC14
+.equ SINT_PEEK  0xC1C
+.equ SINT_POS   0xC10
+.equ SINT_MBCTL 0xC80
+.equ SINT_C28   0xC28
+.equ SINT_C30   0xC30
+.equ SINT_C34   0xC34
+.equ SINT_C38   0xC38
+.equ SINT_C40   0xC40
+.equ SINT_C48   0xC48
+.equ SINT_C8C   0xC8C
+.equ SINT_C94   0xC94
+.equ SINT_C98   0xC98
+.equ SINT_C9C   0xC9C
+.equ SINT_CA4   0xCA4
+.equ SINT_CA8   0xCA8
+.equ SINT_CB4   0xCB4
+.equ DEC_STATUS 0x110
+.equ DEC_320    0x320
+.equ DEC_324    0x324
+.equ DEC_720    0x720
+.equ DEC_72C    0x72C
+.equ DEC_734    0x734
+.equ DEC_740    0x740
+
+; ---- our constants (data image at 0x700)
+.pool 0x700
+.const K_UE      0x1000      ; symbol command: ue(v)
+.const K_NXN     0x38400     ; +0xC28 for I_NxN
+.const K_I16     0x38440     ; +0xC28 for I_16x16 (| coded block pattern)
+.const K_ONES    0xFFFFFFFF
+.const K_2222    0x2222
+.const K_B27     0x8000000
+.const K_B16     0x10000
+.const K_B17     0x20000
+.const K_NB16    0xFFFEFFFF
+.const K_N30000  0xFFFCFFFF
+.const K_N1      0xFFFFFFFE
+.const K_N4      0xFFFFFFFB
+.const K_N8      0xFFFFFFF7
+.const K_NA      0xFFFFFFF5
+.const K_N10     0xFFFFFFEF
+.const K_N20     0xFFFFFFDF
+.const K_MORE    0x7FFFFF00  ; peek bits that mean more slice data than the stop bit
+.const K_LIMIT   100000      ; poll limit
+.const K_812     0x812       ; SINT status bits that must clear before the next MB
+.const K_SKIPC28 0x58400     ; +0xC28 for a skipped MB (dec-data +0x4C0, X-R32PTRACE)
+.const K_INTC28  0x18400     ; +0xC28 for an inter MB (dec-data +0x528)
+.const K_N80000  0xFFF7FFFF  ; flags bit 19 cleared on a skipped MB (dec-data +0x4A8)
+
+entry:
+        mov r40, r2
+        mov r41, #0
+        mov r42, #0
+        ld r43, [P_NMB]
+        ld r44, [P_COL0]
+        ld r45, [P_ROW0]
+        ld r19, [P_BITS]
+        ld r48, [P_MBI]
+        ld r49, [P_MBI2]
+        ld r46, [P_EDGE]
+        ld r47, [P_SLICE]
+        mov r52, #0
+        mov r50, #0
+        mov r51, #0
+        mov r11, #0
+        mov r55, [K_ONES]
+
+; ======================================================== one macroblock
+mb_top:
+        cmp.eq r42, #0
+        b.t mb_first
+        nop
+        ; the codec done with the previous MB: SINT status bit 7 clear
+        ldio r24, [SINT_STAT]
+        mov r25, #0
+wait_a:
+        tst.eq r24, #0x80
+        b.t wait_a_done
+        nop
+        add r25, r25, #1
+        cmp.gt r25, [K_LIMIT]
+        b.t wait_a_done
+        nop
+        ldio r24, [SINT_STAT]
+        b wait_a
+        nop
+wait_a_done:
+        tst.eq r24, #0x300          ; stream error bits
+        b.t more_data
+        nop
+        mov r26, #0x300
+        stio p, [SINT_STAT]
+        or r41, r41, #2
+more_data:
+        ; more_rbsp_data: the 32 bits ahead hold more than the stop bit, or the unit says so
+        ldio r21, [SINT_PEEK]
+        nop
+        tst.eq r21, [K_MORE]
+        b.f mb_go
+        nop
+        cmp.gt r55, #0              ; skipped MBs still to come in this run (dec-prog +0x3C)
+        b.t mb_go
+        nop
+        ldio r20, [SINT_POS]
+        cmp.ne r19, #0              ; sets the flag for the fl below (fl ANDs its condition in)
+        b.f data_end
+        nop
+        add r21, r20, #0x18
+        fl #0, r11, r19
+        b.f mb_go
+        nop
+data_end:
+        or r41, r41, #1
+mb_go:
+        cmp.ne r41, #0
+        b.t slice_end
+        nop
+        tst.eq r40, #0x80
+        xor.f r40, r40, #0x40
+mb_first:
+        mov r56, #0
+        tst.eq r47, #4              ; I slice
+        b.f mb_coded
+        nop
+        tst.eq r47, #8              ; neither I nor P
+        b.t unsupported
+        nop
+        tst.eq r40, #0x10           ; dec-prog +0xC30: the other case was never traced
+        b.t unsupported
+        nop
+        cmp.ge r55, #0
+        b.t skip_have
+        nop
+        mov r26, [K_UE]             ; mb_skip_run
+        stio p, [SINT_SYM]
+        ldio r55, [SINT_SYM]
+        nop
+skip_have:
+        sub r55, r55, #1
+        cmp.ge r55, #0
+        b.f mb_coded
+        nop
+        mov r56, #1
+        ldio r26, [SINT_PEEK]       ; dec-prog +0xC8C reads the peek word on every skipped MB
+        nop
+mb_coded:
+        and r47, r47, [K_N1]
+        and r46, r46, [K_N10]
+        cmp.ne r56, #0
+        b.t skip_mb
+        nop
+        and r54, r40, #0xF
+        tst.eq r47, #2
+        b.f unsupported
+        nop
+        ; mb_type
+        mov r26, [K_UE]
+        stio p, [SINT_SYM]
+        ldio r53, [SINT_SYM]
+        nop
+        tst.eq r47, #8
+        b.f p_type
+        nop
+        cmp.ls r53, #25
+        b.t mbtype_ok
+        nop
+        mov r53, #0
+        or r41, r41, #4
+        b mbtype_ok
+        nop
+p_type:
+        cmp.ls r53, #30
+        b.t p_type_ok
+        nop
+        mov r53, #0
+        or r41, r41, #4
+p_type_ok:
+        cmp.lo r53, #5              ; P_L0_16x16 .. P_8x8ref0: inter
+        b.t mb_wait
+        nop
+        sub r53, r53, #5            ; intra MB in a P slice: I-slice mb_type
+mbtype_ok:
+        or r47, r47, #1             ; intra MB
+mb_wait:
+        cmp.eq r42, #0
+        b.t mb_ctl
+        nop
+        bl sync, r38
+        nop
+        b mb_ctl
+        nop
+
+; ---- the previous MB through the pipeline (status bits 0x812 clear, then +0x110 all idle)
+sync:
+        mov r25, #0
+wait_b:
+        and r26, r24, [K_812]
+        cmp.eq r26, #0
+        b.t wait_b_done
+        nop
+        add r25, r25, #1
+        cmp.gt r25, [K_LIMIT]
+        b.t wait_b_done
+        nop
+        ldio r24, [SINT_STAT]
+        b wait_b
+        nop
+wait_b_done:
+        setp r52
+        stio p, [DEC_740]
+        mov r25, #0
+wait_c:
+        ldio r26, [DEC_STATUS]
+        nop
+        and r27, r26, #0x554
+        cmp.eq r27, #0x554
+        b.t sync_done
+        nop
+        add r25, r25, #1
+        cmp.gt r25, [K_LIMIT]
+        b.t sync_done
+        nop
+        b wait_c
+        nop
+sync_done:
+        br r38
+        nop
+
+; ---- a skipped MB (dec-prog +0xCEC .. +0xE48)
+skip_mb:
+        and r40, r40, [K_N80000]
+        and r26, r40, #0xC0
+        cmp.eq r26, #0xC0           ; dec-prog +0xCF0: the other case was never traced
+        b.t unsupported
+        nop
+        cmp.eq r42, #0
+        b.t skip_ctl
+        nop
+        bl sync, r38
+        nop
+skip_ctl:
+        setp r40
+        stio p, [SINT_MBCTL]
+        ldio r26, [SINT_MBCTL]
+        nop
+        tst.eq r26, #0x20           ; dec-prog +0xDBC sets flags bit 5 from it; +0xE00 then takes
+        b.f unsupported             ; a path the traces never took
+        nop
+        stio #0, [SINT_C30]
+        stio #0, [SINT_C48]
+        stio #0, [SINT_C48]
+        stio #0, [SINT_C34]
+        mov r26, [K_SKIPC28]
+        stio p, [SINT_C28]
+        mov r26, #0x220
+        stio p, [SINT_C40]
+        mov r26, [K_2222]
+        stio p, [SINT_CA4]
+        mov r50, [K_2222]
+        b nb_words
+        nop
+
+; ---- an inter MB (dec-prog +0x117C .. +0x1238): the codec parses the prediction and residual
+p_inter:
+        shl r26, r53, #1
+        stio p, [SINT_C30]
+        cmp.lo r53, #3              ; P_8x8, P_8x8ref0
+        b.t p_inter_c9c
+        nop
+        mov r26, #0x500
+        stio p, [SINT_C9C]
+p_inter_c9c:
+        mov r26, #0x100
+        stio p, [SINT_C9C]
+        mov r26, #0x101
+        stio p, [SINT_C9C]
+        mov r26, #0x400
+        stio p, [SINT_C9C]
+        mov r26, [K_INTC28]
+        stio p, [SINT_C28]
+        ldio r26, [SINT_C38]
+        nop
+        cmp.ne r26, #0              ; dec-prog +0x11E4: non-zero was never traced
+        b.t unsupported
+        nop
+        tst.eq r40, #0x20           ; dec-prog +0x11F8: likewise
+        b.f unsupported
+        nop
+        mov r26, #0x200
+        stio p, [SINT_C40]
+        mov r26, [K_2222]
+        stio p, [SINT_CA4]
+        mov r50, [K_2222]
+        b nb_words
+        nop
+
+mb_ctl:
+        setp r40
+        stio p, [SINT_MBCTL]
+        tst.eq r47, #1
+        b.t p_inter
+        nop
+        cmp.eq r53, #0
+        b.t i_nxn
+        nop
+        cmp.hs r53, #25             ; I_PCM: not handled
+        b.t unsupported
+        nop
+; ---- I_16x16: chroma mode, prediction mode and coded block pattern from mb_type
+        mov r26, [K_UE]
+        stio p, [SINT_SYM]
+        ldio r26, [SINT_SYM]
+        nop
+        shl r26, r26, #16
+        orp r54, r54                ; chroma mode into bits 17:16
+        sub r27, r53, #1
+        and r28, r27, #3            ; Intra16x16PredMode
+        cmp.hi r53, #12
+        b.t i16_luma15
+        nop
+        shl r29, r27, #2
+        and r29, r29, #0x30         ; chroma cbp << 4, luma 0
+        b i16_cbp
+        nop
+i16_luma15:
+        sub r29, r53, #13
+        shl r29, r29, #2
+        or r29, r29, #0xF           ; chroma cbp << 4, luma 15
+i16_cbp:
+        mov r30, [K_I16]
+        setp r29
+        orp r30, r30
+        stio p, [SINT_C28]
+        setp r28
+        stio p, [DEC_324]
+        or r54, r54, #0x100
+        mov r26, [K_2222]
+        stio p, [SINT_CA4]
+        mov r50, [K_2222]
+        b mb_common
+        nop
+; ---- I_NxN: prediction modes by the codec, then the chroma mode
+i_nxn:
+        mov r26, #0x300
+        stio p, [SINT_C9C]
+        mov r26, #0x200
+        stio p, [SINT_C9C]
+        mov r26, [K_UE]
+        stio p, [SINT_SYM]
+        ldio r26, [SINT_SYM]
+        nop
+        shl r26, r26, #16
+        orp r54, r54
+        mov r26, [K_NXN]
+        stio p, [SINT_C28]
+        mov r50, [K_ONES]
+        stio p, [SINT_CA8]
+        ldio r26, [SINT_MBCTL]
+        nop
+        tst.eq r26, [K_B27]
+        or.f r54, r54, #0x300
+        or r47, r47, [K_B16]        ; read +0xCA8 back after the MB
+; ---- both intra types
+mb_common:
+        stio #7, [SINT_C30]
+        mov r26, [K_ONES]
+        stio p, [SINT_C48]
+        mov r27, [K_ONES]
+        stio p, [SINT_C48]
+        mov r26, #0x210
+        stio p, [SINT_C40]
+        ; the unit condition: r9, r12, r13 hold what dec-prog has in them here (R31-20261123-210658
+        ; and X-R31DD: computed in r27..r29 with r12 left stale, this word read false in every MB)
+        ; fl ANDs its unit condition into the flag (X-R31OWNTRACE: flag clear before it, clear
+        ; after; dec-prog always sets the flag with a compare first), so set the flag first
+        cmp.eq r0, #0
+        mov r9, r54
+        shr r13, r9, #16
+        and r12, r13, #3
+        shr r13, r9, #1
+        andp r13, r12
+        fl #2, r0, r13
+        or.f r41, r41, #8
+        setp r54
+        stio p, [DEC_320]
+        or r46, r46, #0x10
+        ; neighbour words (every MB type)
+nb_words:
+        mov r31, r46
+        mov r32, #0
+        mov r33, #0
+        ldio r34, [SINT_C8C]
+        tst.eq r31, #4              ; top MB available
+        b.t no_top
+        nop
+        mov r26, #0
+        stio p, [SINT_CB4]
+        ldio r26, [SINT_CB4]
+        nop
+        shr r32, r26, #24
+        shr r27, r26, #16
+        and r33, r27, #0xFF
+no_top:
+        ldio r26, [SINT_MBCTL]
+        nop
+        tst.eq r26, [K_B27]
+        or.f r31, r31, #0x80
+        setp r31
+        stio p, [DEC_720]
+        shl r27, r33, #8
+        orp r27, r34
+        stio p, [DEC_72C]
+        setp r32
+        stio p, [DEC_734]
+        mov r51, r34
+        setp r48
+        stio p, [SINT_C94]
+        add r48, r48, #0x50         ; 160-byte MB info, two words per MB pair (dec-prog [0x194])
+        tst.eq r47, [K_B16]
+        b.t no_ca8
+        nop
+        ldio r50, [SINT_CA8]
+        and r47, r47, [K_NB16]
+no_ca8:
+        mov r35, #0
+        tst.eq r40, #0x20
+        or.f r35, r35, #2
+        tst.eq r47, #1
+        or.f r35, r35, #1
+        shl r35, r35, #24
+        shl r36, r51, #16
+        orp r35, r35
+        setp r50
+        orp r35, r35
+        stio p, [SINT_C98]
+        ; position word of this MB, and r11 for the fl #0 word
+        shl r11, r45, #8
+        shl r36, r45, #8
+        orp r52, r44
+; ---- next MB position, neighbour bits and edge bits
+        or r40, r40, #0xF
+        mov r46, #0xE
+        cmp.lt r43, #0
+        b.t pos_col
+        nop
+        and r40, r40, [K_N8]
+        sub r43, r43, #1
+        cmp.lt r43, #0
+        b.t pos_col
+        nop
+        and r40, r40, [K_N4]
+        cmp.le r43, #0
+        and.f r40, r40, [K_N1]
+pos_col:
+        add r44, r44, #1
+        cmp.ne r44, [P_LASTCOL]
+        b.t not_last
+        nop
+        and r40, r40, [K_N1]
+        or r46, r46, #0x20
+        b col_done
+        nop
+not_last:
+        and r46, r46, [K_N20]
+col_done:
+        cmp.ls r44, [P_LASTCOL]
+        b.t row_done
+        nop
+        mov r44, #0
+        add r45, r45, #1
+        and r46, r46, [K_N8]
+        and r40, r40, [K_NA]
+        tst.eq r40, #0x20
+        b.f row_done
+        nop
+        mov r26, r48
+        mov r48, r49
+        mov r49, r26
+row_done:
+        cmp.ne r45, #0
+        b.t row_ok
+        nop
+        and r46, r46, [K_N4]
+row_ok:
+        and r26, r40, #0xC0
+        cmp.eq r26, #0x80
+        or.t r47, r47, #2
+        and r52, r52, [K_N30000]
+        tst.eq r40, #0x20
+        b.t pos_done
+        nop
+        or r52, r52, [K_B16]
+        tst.eq r40, #0x40
+        b.t pos_done
+        nop
+        or r52, r52, [K_B17]
+pos_done:
+        add r42, r42, #1
+        cmp.lo r42, [P_PICMB]
+        b.t mb_top
+        nop
+        b unsupported               ; every MB of the picture and the data not ended
+        nop
+
+; ======================================================== end of the slice
+slice_end:
+        mov r25, #0
+wait_d:
+        and r26, r24, [K_812]
+        cmp.eq r26, #0
+        b.t wait_d_done
+        nop
+        add r25, r25, #1
+        cmp.gt r25, [K_LIMIT]
+        b.t wait_d_done
+        nop
+        ldio r24, [SINT_STAT]
+        b wait_d
+        nop
+wait_d_done:
+        setp r52
+        stio p, [DEC_740]
+        mov r25, #0
+wait_e:
+        ldio r26, [DEC_STATUS]
+        nop
+        and r27, r26, #0x554
+        cmp.eq r27, #0x554
+        b.t finish
+        nop
+        add r25, r25, #1
+        cmp.gt r25, [K_LIMIT]
+        b.t finish
+        nop
+        b wait_e
+        nop
+finish:
+        bl results, r39
+        nop
+        mov r26, #7
+        st p, [S_END]
+        event #1
+        signal #7
+        nop                         ; the signal stops one word on: no halt word right behind it
+        nop
+        nop
+        nop
+        halt
+
+unsupported:
+        bl results, r39
+        nop
+        mov r26, #5
+        st p, [S_END]
+        signal #7                   ; only endcode 7 is enabled (R29); S_END = 5 tells the ARM
+        nop
+        nop
+        nop
+        nop
+        halt
+
+results:
+        setp r42
+        st p, [S_CNT]
+        setp r43
+        st p, [S_LEFT]
+        setp r44
+        st p, [S_COL]
+        setp r45
+        st p, [S_ROW]
+        setp r41
+        st p, [S_ERR]
+        br r39
+        nop

@@ -1,0 +1,626 @@
+; r39-enc: our own encoder VCE program for one I (IDR) slice (R39, goal own-enc-vce).
+;
+; Written from what the R38 replay (tools/vce-sim.py --enc on R38-20261124-134043.log, frame 0)
+; shows enc-a-prog doing on the I-slice path (enc-a-prog offsets below), with our own registers,
+; our own data layout (tables and constants in our data image at +0x1000, per-column arrays at
+; +0x1400..) and none of enc-a-data's words.  One launch encodes the whole slice: per macroblock it
+; hands the codec the MB position and QP, waits for the codec's units, copies the neighbour words
+; the codec reports into the next stage, codes the cbp (H.264 Table 9-4) and mb_qp_delta, keeps
+; the per-column neighbour state (type, +0x1110 word, QP, +0x13FC byte, +0x13DC ring) and checks
+; for space in the output buffer at the start of every MB row.  The transform, quantisation,
+; prediction and the bitstream are the codec's: the program writes only codec registers.
+;
+; enc-a-prog's "fl #0, rD, rA" words (op 04 sub 0x1E, b = 0x780) are compares of r[a] against p
+; with the d field as the condition code, and b = 0x7A0 is the tst form (every fl in frames 0..5
+; of R38 agrees; docs/vce-isa.md); this program uses plain compares with memory operands instead.
+;
+; Hardware rules this program keeps (R39, docs/vce-isa.md "Our own encoder program"; vce-as.py checks
+; them): a loaded value reaches p only through its register one word on (nop; setp rX), no memory
+; operand in the word after an ld, no ldio in the word after an st, and codec addresses in the
+; firmware's b forms (vce-as.py picks them).
+;
+; Launch (h264_enc_vce_regs, vcfw.enc.vce_a.regs): PC 0xC; r1 = slice flags (0 for an I slice),
+; r3 = slice QP, r4 = 0xFE00FE, r5 = MBs in the slice, r6 = width in MBs, r7 = first MB row,
+; r8 = output space needed (0x10000), r9 = output buffer size (0x200000), r10 = our reg10 area
+; ({3, pointer}), r14 = 0.  r0..r15 are only read.  Ends with "event #1; halt" (STATUS bit 31,
+; reason 0), as enc-a-prog's +0x1858 -> +0x0..+0x8.  A case this program does not handle (P
+; slice flags in r1, r14 != 0, reg10 word 4 bit 2, an inter MB) ends the same way at once.
+
+; ---- our data image (loaded by the ARM after enc-a-data, at +0x1000, past enc-a-data's 0xC44 bytes)
+.pool 0x1000
+.equ T_INTRA  0x1000      ; Intra codeNum table (48 words)
+.equ T_INTER  0x1100      ; Inter codeNum table (48 words, after 16 pad words)
+; Table 9-4 of H.264 (chroma_format_idc 1): codeNum for each coded_block_pattern, Intra (+0x1000 +
+; 4 * cbp) and Inter (+0x1100 + 4 * cbp), one word each.  Written from the standard's table.
+.const TI00       3
+.const TI01      29
+.const TI02      30
+.const TI03      17
+.const TI04      31
+.const TI05      18
+.const TI06      37
+.const TI07       8
+.const TI08      32
+.const TI09      38
+.const TI10      19
+.const TI11       9
+.const TI12      20
+.const TI13      10
+.const TI14      11
+.const TI15       2
+.const TI16      16
+.const TI17      33
+.const TI18      34
+.const TI19      21
+.const TI20      35
+.const TI21      22
+.const TI22      39
+.const TI23       4
+.const TI24      36
+.const TI25      40
+.const TI26      23
+.const TI27       5
+.const TI28      24
+.const TI29       6
+.const TI30       7
+.const TI31       1
+.const TI32      41
+.const TI33      42
+.const TI34      43
+.const TI35      25
+.const TI36      44
+.const TI37      26
+.const TI38      46
+.const TI39      12
+.const TI40      45
+.const TI41      47
+.const TI42      27
+.const TI43      13
+.const TI44      28
+.const TI45      14
+.const TI46      15
+.const TI47       0
+; 16 words between the tables (not read; distinct values, not a zero run)
+.const PAD0 0x50414400
+.const PAD1 0x50414401
+.const PAD2 0x50414402
+.const PAD3 0x50414403
+.const PAD4 0x50414404
+.const PAD5 0x50414405
+.const PAD6 0x50414406
+.const PAD7 0x50414407
+.const PAD8 0x50414408
+.const PAD9 0x50414409
+.const PADA 0x5041440A
+.const PADB 0x5041440B
+.const PADC 0x5041440C
+.const PADD 0x5041440D
+.const PADE 0x5041440E
+.const PADF 0x5041440F
+.const TP00       0
+.const TP01       2
+.const TP02       3
+.const TP03       7
+.const TP04       4
+.const TP05       8
+.const TP06      17
+.const TP07      13
+.const TP08       5
+.const TP09      18
+.const TP10       9
+.const TP11      14
+.const TP12      10
+.const TP13      15
+.const TP14      16
+.const TP15      11
+.const TP16       1
+.const TP17      32
+.const TP18      33
+.const TP19      36
+.const TP20      34
+.const TP21      37
+.const TP22      44
+.const TP23      40
+.const TP24      35
+.const TP25      45
+.const TP26      38
+.const TP27      41
+.const TP28      39
+.const TP29      42
+.const TP30      43
+.const TP31      19
+.const TP32       6
+.const TP33      24
+.const TP34      25
+.const TP35      20
+.const TP36      26
+.const TP37      21
+.const TP38      46
+.const TP39      28
+.const TP40      27
+.const TP41      47
+.const TP42      22
+.const TP43      29
+.const TP44      23
+.const TP45      30
+.const TP46      31
+.const TP47      12
+; constants (values the R38 replay shows enc-a-prog using; enc-a-prog's own copies are in enc-a-data)
+.const C_NM43     0xFFF8FFCF   ; MB start: next-MB flag bits 4, 5, 16..18 cleared
+.const C_NM45     0xFFFEFF80   ; MB start: +0x13E4 cbp bits 6:0 and bit 16 cleared
+.const C_NM47     0xFFFFFF6F   ; MB start: +0x720 bits 4 and 7 cleared
+.const C_10000    0x10000
+.const C_100000   0x100000
+.const C_30000    0x30000
+.const C_6000     0x6000
+.const C_60000000 0x60000000
+.const C_80000000 0x80000000
+.const C_40000000 0x40000000
+.const C_1000     0x1000
+.const C_1100     0x1100
+.const C_M26      0xFFFFFFE6   ; -26
+.const C_FFFF     0xFFFF
+.const C_NM7F0C   0xFFFF80F3   ; ~(0x7F00 | 0xC)
+.const C_NM7F7F   0xFFFF8080   ; ~(0x7F00 | 0x7F)
+.const C_NM100    0xFFFFFEFF
+.const C_NM8      0xFFFFFFF7
+.const C_NM2000   0xFFFFDFFF
+.const C_NM1      0xFFFFFFFE
+
+; ---- per-column arrays (index 4 * column; zeroed at the start) and scratch words
+.equ A_TYPE   0x1400      ; MB type at each column (enc-a-prog: bytes at +0x59C)
+.equ A_1110   0x1500      ; the +0x1110 word (low half) at each column (+0x49C halfwords)
+.equ A_QP     0x1600      ; QP at each column (+0x69C bytes)
+.equ A_13FC   0x1700      ; the +0x13FC byte at each column (+0x61C bytes)
+.equ A_13DC   0x1800      ; the +0x13DC ring (+0x29C words)
+.equ S_W      0x1900      ; width in MBs
+.equ S_W1     0x1904      ; width - 1
+.equ S_R1     0x1908      ; first row + 1
+.equ S_R8     0x190C      ; output space needed (r8)
+.equ S_4W     0x1910      ; 4 * width
+.equ DMA_DST  0x150       ; our 8 reg10 bytes land here (enc-a-prog's +0x188 dma.rd target)
+.equ ENTRY    0xC
+
+; ---- statistics words enc-a-prog leaves in the parameter block (+0x17A8..+0x17E8)
+.equ ST_104C  0x71C
+.equ ST_1050  0x720
+.equ ST_1018A 0x724
+.equ ST_1018B 0x728
+.equ ST_INTRA 0x72C
+
+; Registers (ours):
+;   r16 F1264  the next-MB flags written to +0x1264 (bits 15:8 = next column)
+;   r17 F720   +0x720 flags: 0,1 always; 2 top row available; 3 left; 4 intra; 5 last MB; 7 type 5
+;   r18 F13E4  +0x13E4 flags (cbp in bits 6:0)
+;   r19 c      column of this MB          r20 cn  (c + 1) mod width
+;   r21 row of the MB after the next (advances when cn wraps)
+;   r22 +0x1004 position (row << 8 | column)   r23 +0x740 word (0x60000000 | row << 8 | column)
+;   r24 MBs left after this one        r25 QP of the last MB with a coded QP   r26 this MB's QP
+;   r27 1 = this is the last MB (no +0x1280 / +0x1284)   r28 MB type   r29 cbp (+0x1290)
+;   r30 mb_qp_delta   r31 +0x128C word   r32 +0x1250 word   r33 +0x1018 word   r34 type above-right
+;   r35 MBs done (the +0x13DC ring starts at the 7th)   r36 +0x1280 word   r37 +0x1284 word
+;   r38 +0x106C word   r40..r47 scratch   r45 / r46 the +0x1000 / +0x127C QP words
+;   r50 sum of +0x1018   r51 sum of +0x104C   r52 sum of +0x1050   r54 intra MBs
+;   r39 4 * cn   r43 4 * c   r48 0xFFFF   r49 0xFF   r55 / r53 load scratch
+;   (no register above r56: neither enc-a-prog nor dec-prog writes r51 or r54..r61, R32's decoder
+;   used up to r56, and the first build, which used r57..r61, never got past the first MB's
+;   +0x100C wait on hardware, R39 run notes)
+
+        halt                            ; 0x0 .. 0x8: not entered (the launch PC is 0xC)
+        halt
+        halt
+start:  cmp.ne r1, #0                   ; slice flags: only the I-slice case (r1 = 0) is ours
+        b.t unsupported
+        nop
+        cmp.ne r14, #0
+        b.t unsupported
+        nop
+        ; scratch words and the per-column arrays
+        setp r6
+        st p, [S_W]
+        sub r40, r6, #1
+        st p, [S_W1]
+        add r40, r7, #1
+        st p, [S_R1]
+        setp r8
+        st p, [S_R8]
+        shl r41, r6, #2
+        st p, [S_4W]
+        mov r40, #0
+zero:   st #0, [r40 + A_TYPE]
+        st #0, [r40 + A_1110]
+        st #0, [r40 + A_QP]
+        st #0, [r40 + A_13FC]
+        st #0, [r40 + A_13DC]
+        add r40, r40, #4
+        cmp.lo r40, [S_4W]
+        b.t zero
+        nop
+        mov r48, [C_FFFF]
+        mov r49, #0xFF
+        mov r50, #0
+        mov r51, #0
+        mov r52, #0
+        mov r54, #0
+        ; our reg10 area: 8 bytes ({3, pointer}) by DMA, each side checked with signal #8
+        ; (enc-a-prog +0x164..+0x198; signal #9 runs on, as there)
+        signal #8
+        signal #9
+        mov r53, r10
+        dmarda r53
+        mov r52, #8
+        mov r53, #DMA_DST
+        dmard r53
+        signal #8
+        signal #9
+        mov r52, #0
+        ld r44, [DMA_DST]               ; word 4 of the area (3); bit 2 picks a path the I slice skips
+        nop
+        tst.ne r44, #4
+        b.t unsupported
+        nop
+        ; frame set-up writes
+        ldio r55, [0xF5C]
+        nop                             ; the loaded register is read one word on (as enc-a-prog)
+        setp r55
+        stio p, [0x104]                 ; +0x104 = +0xF5C
+        stio #0, [0x100]
+        mov z, [C_1000]
+        stio p, [0xC80]
+        and r45, r3, #0x3F              ; QP | 0x40 (bit 6: an I slice)
+        or r45, r45, #0x40
+        and r46, r3, #0x3F
+        shl r46, r46, #8
+        setp r45
+        orp r46, r46                    ; QP << 8 | QP | 0x40
+        setp r3
+        stio p, [0xF74]                 ; QP
+        setp r46
+        stio p, [0xF7C]
+        shr r47, r4, #16
+        stio p, [0xF80]
+        shr r47, r4, #16
+        stio p, [0xF84]
+        mov r40, #8                     ; eight reads of +0xFC0 (values not used)
+fc0:    ldio r55, [0xFC0]
+        sub r40, r40, #1
+        cmp.ne r40, #0
+        b.t fc0
+        nop
+        mov r16, [C_100000]
+        stio p, [0xFD0]
+        mov r36, [C_30000]
+        stio p, [0xFD4]
+        mov r37, #3
+        stio p, [0xFD8]
+        ; MB state for the first MB
+        or r16, r16, #0x104             ; next column 1, bit 2
+        mov r17, #3
+        cmp.ne r7, #0
+        or.t r17, r17, #4               ; a slice below row 0 has a top row
+        mov r18, [C_6000]
+        mov r19, #0
+        mov r20, #1
+        mov r21, r7
+        shl r22, r7, #8
+        mov r23, [C_60000000]
+        setp r22
+        orp r23, r23
+        sub r24, r5, #1
+        mov r25, r3
+        mov r26, r3
+        mov r27, #0
+        mov r35, #0
+        shl r47, r3, #8
+        setp r3
+        orp r47, r47
+        stio p, [0x72C]                 ; QP << 8 | QP
+        stio #0, [0x730]
+
+; ---------------------------------------------------------------- one macroblock
+mb:     shl r39, r20, #2
+        shl r43, r19, #2
+        ld r34, [r39 + A_TYPE]          ; the type stored at column cn (above-right; this row's
+        nop                             ; column 0 when cn = 0); no memory operand right after a load
+        and r16, r16, [C_NM43]
+        and r18, r18, [C_NM45]
+        and r17, r17, [C_NM47]
+        cmp.eq r34, #4
+        or.t r16, r16, [C_10000]
+        cmp.ls r34, #3
+        or.t r16, r16, #0x10            ; above-right not intra (or not there)
+        setp r45
+        stio p, [0x1000]
+        setp r22
+        stio p, [0x1004]
+w100c:  ldio r55, [0x100C]
+        nop
+        tst.eq r55, #0x100              ; wait for bit 8
+        b.t w100c
+        nop
+        ldio r55, [0x1010]
+        ldio r55, [0x1014]
+        ldio r33, [0x1018]
+        ldio r55, [0x101C]
+w1034:  ldio r55, [0x1034]
+        nop
+        tst.eq r55, [C_80000000]
+        b.t w1034
+        nop
+        stio #1, [0x103C]
+        mov r28, #6                     ; MB type: enc-a-prog's rule gives 6 in every I-slice MB
+        st p, [r43 + A_TYPE]
+        setp r33
+        addp r50, r50
+        ldio r55, [0x104C]
+        nop                             ; the loaded register is read one word on (as enc-a-prog)
+        setp r55
+        addp r51, r51
+        ldio r55, [0x1050]
+        nop                             ; the loaded register is read one word on (as enc-a-prog)
+        setp r55
+        addp r52, r52
+        cmp.hi r28, #3
+        add.t r54, r54, #1
+        cmp.lo r28, #5
+        b.t unsupported                 ; an inter MB (enc-a-prog +0xB44): not in an I slice
+        nop
+        ldio r38, [0x106C]
+        or r17, r17, #0x10
+        stio #0, [0x10E4]
+        mov z, [C_1000]
+        stio p, [0x10EC]
+        cmp.eq r28, #5
+        or.t r17, r17, #0x80
+        ldio r55, [0x1110]
+        nop                             ; the loaded register is read one word on (as enc-a-prog)
+        setp r55
+        andp r53, r48
+        st p, [r43 + A_1110]
+        nop                             ; no ldio right after a store
+        ldio r55, [0x1114]
+        nop                             ; the loaded register is read one word on (as enc-a-prog)
+        setp r55
+        stio p, [0x1118]
+        ldio r55, [0x111C]
+        nop                             ; the loaded register is read one word on (as enc-a-prog)
+        setp r55
+        stio p, [0x1120]
+        ldio r55, [0x1124]
+        nop                             ; the loaded register is read one word on (as enc-a-prog)
+        setp r55
+        stio p, [0x1128]
+        ldio r55, [0x112C]
+        nop                             ; the loaded register is read one word on (as enc-a-prog)
+        setp r55
+        stio p, [0x1130]
+        setp r38
+        stio p, [0x113C]
+        mov z, [C_1000]
+        stio p, [0x1144]
+        ldio r32, [0x1250]
+        setp r16
+        stio p, [0x1264]
+        ld r55, [r39 + A_1110]          ; the +0x1110 word kept at column cn
+        nop                             ; p is the loaded word only via the register (X-R39STEP)
+        setp r55
+        stio p, [0x1268]
+        setp r46
+        stio p, [0x127C]
+        cmp.ne r27, #0
+        b.t w1288
+        nop
+        setp r36
+        stio p, [0x1280]
+        setp r37
+        stio p, [0x1284]
+w1288:  ldio r55, [0x1288]
+        nop
+        tst.eq r55, #1                  ; wait for bit 0
+        b.t w1288
+        nop
+        ldio r31, [0x128C]
+        ldio r29, [0x1290]              ; cbp
+        setp r25
+        subp r30, r26                   ; mb_qp_delta = QP - last coded QP, into -26..25
+        cmp.gt r30, #25
+        sub.t r30, r30, #52
+        cmp.lt r30, [C_M26]
+        add.t r30, r30, #52
+        shl r40, r29, #2
+        cmp.hi r28, #3
+        ld.t r55, [r40 + T_INTRA]
+        ld.f r55, [r40 + T_INTER]
+        nop
+        setp r55
+        stio p, [0x13A8]                ; codeNum of coded_block_pattern
+        mov z, [C_1000]
+        stio p, [0x13B0]
+        cmp.eq r29, #0
+        b.t nocbp
+        nop
+        tst.eq r29, #0xF
+        b.t qpd
+        nop
+        cmp.ls r28, #3
+        b.t unsupported                 ; enc-a-prog +0x13EC (inter MB with luma cbp): not in I
+        nop
+qpd:    setp r30
+        stio p, [0x13BC]
+        mov z, [C_1100]
+        stio p, [0x13C4]
+        mov r25, r26
+nocbp:  cmp.ne r19, #0
+        b.t space_ok
+        nop
+space:  ldio r40, [0x13C8]              ; first MB of a row: wait for r8 bytes of output space
+        ldio r41, [0x13CC]
+        nop
+        setp r41
+        subp r42, r40                   ; +0x13C8 - +0x13CC, wrapped by the buffer size r9
+        cmp.lt r42, #0
+        b.f space_pos
+        nop
+        setp r9
+        addp r42, r42
+space_pos:
+        cmp.hs r42, [S_R8]
+        b.t space_ok
+        nop
+        cmp.eq r40, #0
+        b.t space_ok
+        nop
+        b space
+        nop
+space_ok:
+        setp r29
+        orp r18, r18
+        cmp.lo r35, #6                  ; +0x13E0 = +0x13DC two MBs back, from the 7th MB on
+        b.t no13dc
+        nop
+        sub r40, r19, #6
+        cmp.lt r40, #0
+        b.f ring
+        nop
+        setp r6
+        addp r40, r40
+ring:   shl r40, r40, #2
+        ldio r55, [0x13DC]
+        nop                             ; the loaded register is read one word on (as enc-a-prog)
+        setp r55
+        st p, [r40 + A_13DC]
+        ld r55, [r43 + A_13DC]
+        nop                             ; p is the loaded word only via the register (X-R39STEP)
+        setp r55
+        stio p, [0x13E0]
+no13dc: add r35, r35, #1
+        setp r18
+        stio p, [0x13E4]
+w13e8:  ldio r55, [0x13E8]
+        nop
+        tst.eq r55, [C_40000000]
+        b.t w13e8
+        nop
+        ld r55, [r39 + A_QP]            ; QP above << 8 | this QP
+        nop
+        shl r55, r55, #8
+        setp r25
+        orp r55, r55
+        stio p, [0x72C]
+        setp r25
+        st p, [r39 + A_QP]
+        setp r17
+        stio p, [0x720]
+        ld r55, [r43 + A_13FC]          ; the +0x13FC byte of the MB above
+        nop                             ; p is the loaded word only via the register (X-R39STEP)
+        setp r55
+        stio p, [0x734]
+        ldio r55, [0x13FC]
+        nop                             ; the loaded register is read one word on (as enc-a-prog)
+        setp r55
+        andp r53, r49
+        st p, [r43 + A_13FC]
+        setp r31
+        stio p, [0x738]
+        setp r32
+        stio p, [0x73C]
+        setp r23
+        stio p, [0x740]
+        ; advance to the next MB (enc-a-prog +0x1668..+0x179C)
+        mov r26, r3
+        mov r19, r20
+        add r20, r20, #1
+        add r22, r22, #1
+        sub r24, r24, #1
+        add r23, r23, #1
+        add r16, r16, #0x100
+        cmp.ne r20, [S_W]
+        b.t e1
+        nop
+        mov r20, #0                     ; the next MB is the last of its row
+        add r21, r21, #1
+        and r16, r16, [C_NM7F0C]
+        or r16, r16, #3
+        mov r27, #0
+        cmp.eq r24, #0
+        mov.t r27, #1
+        or.t r17, r17, #0x20
+        b endmb
+        nop
+e1:     cmp.ne r20, #1
+        b.t e2
+        nop
+        shl r22, r21, #8                ; the next MB starts row r21
+        and r23, r23, [C_NM7F7F]
+        and r40, r21, #0x7F
+        shl r40, r40, #8
+        setp r40
+        orp r23, r23
+        and r40, r19, #0x7F
+        setp r40
+        orp r23, r23
+        and r18, r18, [C_NM100]
+        and r17, r17, [C_NM8]
+        cmp.ne r21, [S_R1]
+        b.t e1b
+        nop
+        and r18, r18, [C_NM2000]        ; the slice's second row: the top row is there from now on
+        or r18, r18, #0x200
+        or r17, r17, #4
+e1b:    or r16, r16, #4
+        cmp.ne r21, #0
+        or.t r16, r16, #8
+        b endmb
+        nop
+e2:     cmp.ne r20, #2
+        b.t e3
+        nop
+        or r18, r18, #0x100             ; the next MB has a left neighbour
+        or r17, r17, #8
+        b endmb
+        nop
+e3:     cmp.ne r20, [S_W1]
+        and.f r16, r16, [C_NM1]         ; the next MB is the row's second last
+endmb:  cmp.ge r24, #0
+        b.t mb
+        nop
+
+; ---------------------------------------------------------------- end of the slice
+        ld r40, [ST_1018B]              ; statistics, as enc-a-prog adds them up
+        nop
+        setp r50
+        addp r40, r40
+        st p, [ST_1018B]
+        ld r40, [ST_1018A]
+        nop
+        setp r50
+        addp r40, r40
+        st p, [ST_1018A]
+        ld r40, [ST_104C]
+        nop
+        setp r51
+        addp r40, r40
+        st p, [ST_104C]
+        ld r40, [ST_1050]
+        nop
+        setp r52
+        addp r40, r40
+        st p, [ST_1050]
+        setp r54
+        st p, [ST_INTRA]
+        nop                             ; no ldio right after a store
+w1424:  ldio r55, [0x1424]
+        nop
+        tst.ne r55, #0x80
+        b.t w1424
+        nop
+w1428:  ldio r55, [0x1428]
+        nop
+        tst.eq r55, [C_80000000]
+        b.t w1428
+        nop
+        event #1
+        halt
+unsupported:
+        event #1
+        halt
