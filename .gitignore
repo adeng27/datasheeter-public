@@ -1,0 +1,5 @@
+__pycache__/
+.DS_Store
+datasheeter/config.local.toml
+libpi/libpi.a.list
+datasheeter/meta/traces/*/transcript.jsonl

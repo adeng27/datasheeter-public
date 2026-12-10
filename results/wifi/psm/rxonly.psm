@@ -1,0 +1,288 @@
+// R13/R14 rxonly: our own receive-only D11 PSM program.  Assembled by code/psm-asm.py (R12's allow-list).
+// R12's init and self-suspend handshake, then a dispatcher on COND_RX_PLCP / COND_RX_FIFOFULL / COND_RX_COMPLETE
+// that hands every received frame to receive FIFO 0 with a 24-byte header built in SHM (wd11.rxhdr.len).
+//
+// The per-frame receive-engine register VALUES are the vendor 7.45.98 ucode's (q.wd11.rev39_fifoctl1; our reading
+// of its listing, psm-vendor-ucode-notes s.5).  Since R15 they live in ../vendor-data/rxe-ucode.inc (.include below),
+// which records each value's vendor ucode word offsets (PCs) and image offsets.  They are register data, not vendor
+// code: the instruction sequence around them is ours and much shorter (no frame-type parsing, no response, no crypto).
+//
+// Destinations: SHM words, GPRs, the receive-engine block spr000-spr03F (FIFOCTL1, RXHDR_OFFSET/LEN, RXE_0x48,
+// RXE_0x54), PHY_HDR_Parameter and MAC_IRQLO.  No TXE, template, BRC, IFS or TSF register is written (the assembler
+// refuses them), so this program has no transmit path.
+//
+// SHM layout (16-bit word addresses; byte offset = 2 x word).  Counters are written only by this program; the host
+// zeroes 0x60-0x6F before it starts the PSM.
+.equ UCODESTAT  0x20        // wd11.shm.ucodestat: byte 0x40; 1 init, 3 suspended, 2 active
+.equ C_LOOP_LO  0x60        // dispatcher passes, 32 bit (heartbeat)
+.equ C_LOOP_HI  0x61
+.equ C_PLCP     0x62        // EOI(COND_RX_PLCP) events taken
+.equ C_CMPL     0x63        // COND_RX_COMPLETE with a frame in progress (our flag r10)
+.equ C_PUSH     0x64        // frames pushed (FIFOBUSY seen to fall)
+.equ C_OVF_LO   0x65        // overflow handler entries (COND_RX_FIFOFULL or RXE_0x1a bit 15), 32 bit
+.equ C_OVF_HI   0x66
+.equ C_DISC     0x67        // frames dropped in rx_plcp / rx_complete (receive-engine abort bits)
+.equ C_TMO      0x68        // bounded waits that ran out (65536 passes)
+.equ C_IDLE     0x69        // COND_RX_COMPLETE with no frame in progress
+.equ C_FCSBAD   0x6A        // frames whose header got RXS_FCSERR (COND_RX_FCS_GOOD false)
+.equ L_FC1      0x6B        // FIFOCTL1 just before the last push
+.equ L_02B      0x6C        // RXE_0x56 at the last rx_complete (before the EOI wait)
+.equ L_FLEN     0x6D        // FRAMELEN at the last push
+.equ C_NOBUSY   0x6E        // pushes where FIFOBUSY was never seen set (busy wait ran out)
+.equ C_OVF1A    0x6F        // overflow entries from RXE_0x1a bit 15 (the rest: COND_RX_FIFOFULL)
+.equ D_FLUSH    0x70        // diagnostics (host zeroes 0x70-0x7F too): PLCP while FIFOCTL1 bit 2 (flush) was set
+.equ D_B12      0x71        // drops: RXE_0x1a bit 12 never set within B12_POLLS polls
+.equ D_HDR15    0x72        // drops: RXE_0x1a bit 15 while waiting for the MAC header
+.equ D_LEN14    0x73        // drops: RXE_0x1a bit 14 while waiting on RXE_0x56 bit 15
+.equ D_ENC      0x74        // drops: RXE_ENCODING bit 4
+.equ D_LENBAD   0x75        // drops: RXE_0x56 length >= 0xFF0
+.equ D_ONE      0x76        // drops: RXE_0x56 length == 1
+.equ D_CMPL15   0x77        // drops: RXE_0x1a bit 15 while waiting for EOI(RX_COMPLETE)
+.equ S_1A       0x78        // RXE_0x1a at the last PLCP event
+.equ S_0E       0x79        // RXE_ENCODING at the last PLCP event
+.equ S_FC1      0x7A        // FIFOCTL1 at the last PLCP event
+.equ S_B12P     0x7B        // polls until RXE_0x1a bit 12 was seen (last frame)
+.equ S_1A_D     0x7C        // RXE_0x1a at the last drop
+.equ S_0C_D     0x7D        // FRAMELEN at the last drop
+.equ B12_POLLS  1000        // our choice: ~40 us at R12's ~24 M loop passes per second
+.equ C_LATE     0x7E        // frames whose copy started only at RX_COMPLETE
+.equ RXS2_LATE  1           // our RxStatus2 bit 0
+.include "../vendor-data/rxe-ucode.inc"   // vendor-ucode values: FC1_*, RXE*, LEN_*, COPY_AT, *_BIT, HDR block
+.equ HDR_WORDS  12          // wd11.rxhdr.len 24 bytes = 12 16-bit words
+.equ RXS_FCSERR DF_WD11_RXS_FCSERR
+.equ COND_TRUE     DF_WD11_PSM_COND_TRUE
+.equ COND_MACEN    DF_WD11_PSM_COND_MACEN
+.equ COND_PLCP     DF_WD11_PSM_COND_RX_PLCP
+.equ COND_CMPL     DF_WD11_PSM_COND_RX_COMPLETE
+.equ COND_FBUSY    DF_WD11_PSM_COND_RX_FIFOBUSY
+.equ COND_FFULL    DF_WD11_PSM_COND_RX_FIFOFULL
+.equ COND_FCSGOOD  DF_WD11_PSM_COND_RX_FCS_GOOD
+.equ EOI_PLCP   0x8E        // DF_WD11_PSM_COND_EOI | COND_RX_PLCP (wd11.psm.cond_encoding; the host build checks it)
+.equ EOI_CMPL   0x86        // DF_WD11_PSM_COND_EOI | COND_RX_COMPLETE
+.equ EOI_FFULL  0x8D        // DF_WD11_PSM_COND_EOI | COND_RX_FIFOFULL
+
+// SPRs (openfwwf-spr-inc names; sprN = core 0x400 + 2N, wd11.psm.spr_core_offset):
+//   spr004 RXE_FIFOCTL1  spr005 Received_Frame_Count  spr007 RXE_RXHDR_OFFSET  spr008 RXE_RXHDR_LEN
+//   spr009/spr00A/spr01A/spr01B RXE_PHYRXSTAT0-3  spr00C RXE_FRAMELEN  spr00D RXE_0x1a  spr00E RXE_ENCODING
+//   spr024 RXE_0x48  spr02A RXE_0x54  spr02B RXE_0x56  spr042 MAC_IRQLO  spr049 PHY_HDR_Parameter
+//   spr11F: read only, the vendor's RxTSFTime source (PC 0x0A5F)
+// GPRs: r1 wait counter, r5-r7 scratch, r10 frame-in-progress flag, r21 FIFOCTL1 bits 13:6
+
+init:                                   // PC 0 (wd11.psm.reset_vector)
+    mov   1, [UCODESTAT]                // INIT
+    orx   0, 1, 1, spr049, spr049       // PHY_HDR_Parameter bit 1 (MAC-PHY clock enable), as R12
+    mov   0, r10
+    mov   FC1_BITS, r21
+suspend:                                // wd11.psm.selfsuspend, as R12
+    mov   3, [UCODESTAT]
+    mov   1, spr042                     // MI_MACSSPNDD
+wait_macen:
+    jnext COND_MACEN, wait_macen
+    mov   2, [UCODESTAT]                // ACTIVE
+    // leave the receive engine clean whatever ucode ran before (vendor discard 0x0D12-0x0D15)
+    orx   7, 0, RXE48_LOW, spr024, spr024
+    mov   0, spr02A
+    mov   FC1_FLUSH, spr004
+
+loop:                                   // dispatcher, in the vendor's order (00C7, 00CA, 00CB, 00CC)
+    add.  [C_LOOP_LO], 1, [C_LOOP_LO]
+    addc  [C_LOOP_HI], 0, [C_LOOP_HI]
+    jext  EOI_PLCP, rx_plcp
+    jext  COND_FFULL, overflow
+    jnzx  0, 15, spr00D, 0, overflow_1a // RXE_0x1a bit 15: overflow (OpenFWWF RXE_0x1a_OVERFLOW)
+    jext  COND_CMPL, rx_complete
+    jext  COND_TRUE, loop
+
+// ---------------------------------------------------------------- a valid PLCP: arm the receive engine
+rx_plcp:
+    add   [C_PLCP], 1, [C_PLCP]
+    or    spr00D, 0, [S_1A]             // diagnostics: receive-engine state at the PLCP event
+    or    spr00E, 0, [S_0E]
+    or    spr004, 0, [S_FC1]
+    jnzx  0, FC1_FLUSH_BIT, spr004, 0, d_flush  // air-buffer flush in progress: try later (OpenFWWF)
+    mov   0, r1
+plcp_b12:                               // RXE_0x1a bit 12: receive in progress (vendor 0857 drops the frame without it;
+    jnzx  0, RXE1A_BUSY_BIT, spr00D, 0, plcp_go // the vendor tests it ~30 instructions after the event, so we poll)
+    add   r1, 1, r1
+    jne   r1, B12_POLLS, plcp_b12
+    jext  COND_TRUE, d_b12
+plcp_go:
+    or    r1, 0, [S_B12P]
+    orx   7, 0, RXE48_LOW, spr024, spr024
+    mov   RXE54_PLCP, spr02A
+    orx   6, 6, FC1_PLCP_B6, 0, spr004  // FIFOCTL1 = FC1_PLCP (0x0040)
+    mov   0, r1
+plcp_hdr:                               // wait for the MAC header to start: FRAMELEN >= 2 or RX_COMPLETE (vendor 0867-087C)
+    jnzx  0, 15, spr00D, 0, d_hdr15
+    jext  COND_CMPL, plcp_len
+    jnzx  14, HDR_START_SHIFT, spr00C, 0, plcp_len
+    add   r1, 1, r1
+    jne   r1, 0, plcp_hdr
+    jext  COND_TRUE, timeout
+plcp_len:                               // vendor 08A1: only with RXE_ENCODING bit 9 set does it wait on RXE_0x56
+    jzx   0, ENC_LEN_BIT, spr00E, 0, plcp_arm  // and run the length checks
+    mov   0, r1
+plcp_len_w:                             // wait while RXE_0x56 bit 15; RXE_0x1a bit 14 aborts
+    jzx   0, RXE56_BUSY_BIT, spr02B, 0, plcp_chk
+    jnzx  0, RXE1A_ABORT_BIT, spr00D, 0, d_len14
+    add   r1, 1, r1
+    jne   r1, 0, plcp_len_w
+    jext  COND_TRUE, timeout
+plcp_chk:
+    jnzx  0, ENC_DROP_BIT, spr00E, 0, d_enc
+    mov   LEN_MASK, r5
+    and   spr02B, r5, r6
+    mov   LEN_BAD, r5
+    and   r6, r5, r7
+    je    r7, r5, d_lenbad
+plcp_arm:
+    mov   LEN_MASK, r5
+    and   spr02B, r5, r6
+    or    r6, 0, spr02A                 // RXE_0x54 = RXE_0x56 & LEN_MASK
+    je    r6, LEN_ONE, d_one
+    orx   7, 6, r21, spr004, spr004     // FIFOCTL1 bits 13:6 = FC1_BITS
+    mov   1, r10                        // frame in progress
+    jext  EOI_CMPL, plcp_copy           // drop a COND_RX_COMPLETE left from before this frame (R13 run 164200:
+plcp_copy:                              // without this the push fired at once with FRAMELEN 6)
+    mov   0, r11                        // r11: copy started late (at RX_COMPLETE), reported in RxStatus2 bit 0
+    mov   0, r1
+plcp_copy_w:                            // until FRAMELEN >= COPY_AT or RX_COMPLETE.  Setting the copy bits at
+    sub   spr00C, COPY_AT, r7           // once (R13 run 170510) left COND_RX_FCS_GOOD false for nearly every frame
+    jzx   0, 15, r7, 0, plcp_copy_go    // FRAMELEN - 0x26 >= 0 (sign bit clear)
+    jext  COND_CMPL, plcp_copy_late
+    jnzx  0, 15, spr00D, 0, d_hdr15
+    add   r1, 1, r1
+    jne   r1, 0, plcp_copy_w
+    jext  COND_TRUE, timeout
+plcp_copy_late:                         // a frame shorter than 0x26 bytes: the copy starts after it ended
+    mov   RXS2_LATE, r11
+    add   [C_LATE], 1, [C_LATE]
+plcp_copy_go:
+    orx   1, 0, FC1_COPY, spr004, spr004  // OpenFWWF start_frame_analysis L978: FIFOCTL1 bits 1:0 = 10
+    jext  COND_TRUE, loop               // (copy the air-buffer into the rx-buffer); without it R13 runs 164741/165302
+                                        // pushed each frame's bytes one push late
+d_flush:
+    add   [D_FLUSH], 1, [D_FLUSH]
+    jext  COND_TRUE, loop
+d_b12:
+    add   [D_B12], 1, [D_B12]
+    jext  COND_TRUE, discard
+d_hdr15:
+    add   [D_HDR15], 1, [D_HDR15]
+    jext  COND_TRUE, discard
+d_len14:
+    add   [D_LEN14], 1, [D_LEN14]
+    jext  COND_TRUE, discard
+d_enc:
+    add   [D_ENC], 1, [D_ENC]
+    jext  COND_TRUE, discard
+d_lenbad:
+    add   [D_LENBAD], 1, [D_LENBAD]
+    jext  COND_TRUE, discard
+d_one:
+    add   [D_ONE], 1, [D_ONE]
+    jext  COND_TRUE, discard
+
+// ---------------------------------------------------------------- reception finished: header, push
+rx_complete:
+    jne   r10, 0, rxc_frame
+    add   [C_IDLE], 1, [C_IDLE]
+    jext  EOI_CMPL, loop                // consume the event
+    jext  COND_TRUE, loop
+rxc_frame:
+    add   [C_CMPL], 1, [C_CMPL]
+    mov   0, r1
+rxc_w:                                  // until RXE_0x1a bit 12 (receive in progress) clears; abort / overflow
+    jnzx  0, 15, spr00D, 0, d_cmpl15
+    jext  COND_FFULL, overflow
+    jzx   0, RXE1A_BUSY_BIT, spr00D, 0, rxc_56
+    add   r1, 1, r1
+    jne   r1, 0, rxc_w
+    jext  COND_TRUE, timeout
+rxc_56:                                 // while RXE_0x56 bit 15 and not RXE_0x1a bit 14
+    mov   0, r1
+rxc_56w:
+    jzx   0, RXE56_BUSY_BIT, spr02B, 0, rxc_eoi
+    jnzx  0, RXE1A_ABORT_BIT, spr00D, 0, rxc_eoi
+    add   r1, 1, r1
+    jne   r1, 0, rxc_56w
+    jext  COND_TRUE, timeout
+rxc_eoi:                                // vendor 0A61-0A64: until EOI(RX_COMPLETE) for this frame (the stale one was
+    or    spr02B, 0, [L_02B]            // cleared at the PLCP); abort on RXE_0x1a bit 15, overflow on FIFOFULL
+    mov   0, r1
+rxc_eoiw:
+    jnzx  0, 15, spr00D, 0, d_cmpl15
+    jext  COND_FFULL, overflow
+    jext  EOI_CMPL, rxc_hdr
+    add   r1, 1, r1
+    jne   r1, 0, rxc_eoiw
+    jext  COND_TRUE, timeout
+rxc_hdr:                                // d11rxhdr (wd11.rxhdr.len), SHM placement from rxe-ucode.inc
+    or    spr00C, 0, [HDR_FLEN]         // RxFrameSize = FRAMELEN (FIFOCTL1 bit 5 never set: no pad)
+    mov   0, [HDR_PAD]
+    or    spr009, 0, [HDR_PHY0]
+    or    spr00A, 0, [HDR_PHY1]
+    or    spr01A, 0, [HDR_PHY2]
+    or    spr01B, 0, [HDR_PHY3]
+    mov   0, [HDR_PHY4]
+    mov   0, [HDR_PHY5]
+    mov   0, [HDR_RXS1]
+    jext  COND_FCSGOOD, rxc_fcs_ok
+    mov   RXS_FCSERR, [HDR_RXS1]
+    add   [C_FCSBAD], 1, [C_FCSBAD]
+rxc_fcs_ok:
+    or    r11, 0, [HDR_RXS2]            // ours: bit 0 = the copy started at RX_COMPLETE (frame shorter than 0x26)
+    or    spr11F, 0, [HDR_TSF]
+    mov   0, [HDR_CHAN]
+    or    spr004, 0, [L_FC1]
+    or    spr00C, 0, [L_FLEN]
+push:                                   // wd11.rxe.push_sequence (OpenFWWF push_frame_into_fifo)
+    mov   HDR, spr007                   // RXHDR_OFFSET: SHM word address
+    mov   HDR_WORDS, spr008             // RXHDR_LEN: 16-bit words
+    orx   1, 0, 1, spr004, spr004       // FIFOCTL1 bits 1:0 = 01: start the copy
+    mov   0, r1
+push_w1:                                // until FIFOBUSY rises
+    jext  COND_FFULL, overflow
+    jext  COND_FBUSY, push_w2
+    add   r1, 1, r1
+    jne   r1, 0, push_w1
+    add   [C_NOBUSY], 1, [C_NOBUSY]     // never seen busy: the copy may already be over; go on
+push_w2:
+    mov   0, r1
+push_w2l:                               // while FIFOBUSY
+    jext  COND_FFULL, overflow
+    jnext COND_FBUSY, push_done
+    add   r1, 1, r1
+    jne   r1, 0, push_w2l
+    jext  COND_TRUE, timeout
+push_done:
+    jext  COND_FFULL, overflow
+    add   [C_PUSH], 1, [C_PUSH]
+    nand  spr004, FC1_COPY_CLR, spr004  // OpenFWWF L1128: clear bit 1.  The vendor's bits 5:0 = 0x02 there
+                                        // is left out: here it copied the air-buffer again after the push
+    mov   0, r10
+    jext  COND_TRUE, loop
+
+// ---------------------------------------------------------------- drop paths
+d_cmpl15:
+    add   [D_CMPL15], 1, [D_CMPL15]
+    jext  COND_TRUE, discard
+timeout:
+    add   [C_TMO], 1, [C_TMO]
+discard:                                // (diagnostics: state at the drop)
+    or    spr00D, 0, [S_1A_D]
+    or    spr00C, 0, [S_0C_D]                                // vendor 0D12-0D15
+    add   [C_DISC], 1, [C_DISC]
+    jext  COND_TRUE, rx_reset
+overflow_1a:
+    add   [C_OVF1A], 1, [C_OVF1A]
+overflow:                               // vendor 0CA2 -> 17E2
+    add.  [C_OVF_LO], 1, [C_OVF_LO]
+    addc  [C_OVF_HI], 0, [C_OVF_HI]
+    jext  EOI_FFULL, rx_reset           // clear COND_RX_FIFOFULL (vendor 0CA7 'jext 0x8D', OpenFWWF L1265 extcond_eoi_only)
+rx_reset:
+    orx   7, 0, RXE48_LOW, spr024, spr024
+    mov   0, spr02A
+    mov   FC1_FLUSH, spr004
+    mov   0, r10
+    jext  COND_TRUE, loop

@@ -1,0 +1,55 @@
+// R12 heartbeat: our own D11 PSM program (q.wd11.min_rx_program step 1).  Assembled by code/psm-asm.py.
+// It touches only SHM words and the SPRs Ext-IHR address/data (PHY read), PHY_HDR_Parameter and MAC_IRQLO.
+// No receive, no transmit, no TSF, no template: nothing here can make the MAC send a frame.
+//
+// SHM layout (16-bit word addresses; SHM byte offset = 2 x word, wd11.psm.operand_classes notes)
+.equ UCODESTAT  0x20        // wd11.shm.ucodestat: SHM byte 0x40 = word 0x20; 1 init, 3 suspended, 2 active
+.equ CNT_LO     0x60        // our choice: 32-bit loop counter, SHM bytes 0xC0-0xC3 (low word first)
+.equ CNT_HI     0x61
+.equ PHYVER     0x62        // our choice: PHY register 0 as read through Ext-IHR (SHM byte 0xC4)
+.equ PHYPOLLS   0x63        // our choice: busy polls until the read completed, 0xFFFF on timeout (byte 0xC6)
+.equ PHY_REG    0x0000      // PHY register 0: R9's snapshot has PHY 0x000 = 0xDC00 = D11 phyversion
+.equ EXTIHR_RD  0x6000      // wd11.psm.phy_access: address bits 14:13 = 3 starts a read; bit 14 = busy
+.equ COND_TRUE  DF_WD11_PSM_COND_TRUE
+.equ COND_MACEN DF_WD11_PSM_COND_MACEN
+
+// spr018 SPR_Ext_IHR_Address, spr019 SPR_Ext_IHR_Data, spr042 SPR_MAC_IRQLO, spr049 SPR_PHY_HDR_Parameter
+// (b43-spr-inc-nexmon; wd11.psm.spr_core_offset)
+
+init:                                   // PC 0 (wd11.psm.reset_vector)
+    mov   1, [UCODESTAT]                // INIT
+    mov   0, [PHYPOLLS]
+    orx   0, 1, 1, spr049, spr049       // PHY_HDR_Parameter bit 1 set (MAC-PHY clock enable, as the init of both references)
+    mov   0, r1
+phy_idle:                               // wait for Ext-IHR not busy (bounded: 65536 polls)
+    jzx   0, 14, spr018, 0, phy_start
+    add   r1, 1, r1
+    jne   r1, 0, phy_idle
+    jext  COND_TRUE, phy_timeout
+phy_start:
+    mov   EXTIHR_RD, spr018             // read PHY_REG (0) | 3 << 13
+    mov   0, r2
+phy_wait:
+    jzx   0, 14, spr018, 0, phy_done
+    add   r2, 1, r2
+    jne   r2, 0, phy_wait
+    jext  COND_TRUE, phy_timeout
+phy_done:
+    or    spr019, 0, [PHYVER]
+    or    r2, 0, [PHYPOLLS]
+    jext  COND_TRUE, suspend
+phy_timeout:
+    mov   0xEEEE, [PHYVER]
+    mov   0xFFFF, [PHYPOLLS]
+
+suspend:                                // wd11.psm.selfsuspend
+    mov   3, [UCODESTAT]                // SUSPENDED
+    mov   1, spr042                     // MAC_IRQLO = MI_MACSSPNDD: the host sees macintstatus bit 0
+wait_macen:
+    jnext COND_MACEN, wait_macen        // until the host sets maccontrol EN_MAC
+    mov   2, [UCODESTAT]                // ACTIVE
+
+loop:                                   // heartbeat: 32-bit counter in SHM
+    add.  [CNT_LO], 1, [CNT_LO]
+    addc  [CNT_HI], 0, [CNT_HI]
+    jext  COND_TRUE, loop
